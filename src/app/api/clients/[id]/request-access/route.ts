@@ -1,0 +1,118 @@
+import { NextResponse } from "next/server"
+import prisma from "@/lib/prisma"
+import { getServerSession } from "next-auth"
+import { authOptions } from "@/app/api/auth/[...nextauth]/route"
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const params = await context.params
+    const clientId = params.id
+
+    const session = await getServerSession(authOptions)
+    if (!session || !session.user?.email) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+    }
+
+    const dbSessionUser = await prisma.user.findUnique({
+      where: { email: session.user.email }
+    })
+
+    if (!dbSessionUser) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+    }
+
+    const client = await prisma.client.findUnique({
+      where: { id: clientId }
+    })
+
+    if (!client) {
+      return NextResponse.json({ error: "Client not found" }, { status: 404 })
+    }
+
+    // 1. Check if user is already assigned to this client
+    const isPrimarySalesperson = client.salespersonId === dbSessionUser.id
+    const secondaryAssignmentCount = await prisma.clientAssignment.count({
+      where: {
+        clientId: client.id,
+        userId: dbSessionUser.id
+      }
+    })
+
+    if (isPrimarySalesperson || secondaryAssignmentCount > 0) {
+      return NextResponse.json(
+        { error: "You already have access/assignment to this client." },
+        { status: 400 }
+      )
+    }
+
+    // Parse request body for optional notes
+    const body = await request.json().catch(() => ({}))
+    const notes = body.notes || null
+
+    // 2. Create or Update (upsert) the access request record
+    const accessRequest = await prisma.clientAccessRequest.upsert({
+      where: {
+        clientId_userId: {
+          clientId: client.id,
+          userId: dbSessionUser.id
+        }
+      },
+      create: {
+        clientId: client.id,
+        userId: dbSessionUser.id,
+        userName: dbSessionUser.name || dbSessionUser.email || "Unknown User",
+        status: "Requested",
+        notes
+      },
+      update: {
+        status: "Requested",
+        notes,
+        rejectionReason: null,
+        updatedAt: new Date()
+      }
+    })
+
+    // 3. Fetch all Admin and Super Admin users to notify them
+    const admins = await prisma.user.findMany({
+      where: {
+        role: { in: ["ADMIN", "SUPER_ADMIN"] },
+        isActive: true,
+        deletedAt: null
+      }
+    })
+
+    if (admins.length > 0) {
+      await prisma.notification.createMany({
+        data: admins.map(admin => ({
+          userId: admin.id,
+          title: "Client Access Request",
+          message: `${dbSessionUser.name || dbSessionUser.email} has requested access to client "${client.companyName}" (${client.clientId}).`,
+          type: "CLIENT_ACCESS_REQUEST",
+          link: `/settings` // Redirects to settings console where requests tab resides
+        }))
+      })
+    }
+
+    // 4. Log Activity
+    await prisma.activityLog.create({
+      data: {
+        userId: dbSessionUser.id,
+        action: "REQUESTED_CLIENT_ACCESS",
+        entityType: "CLIENT",
+        entityId: client.id,
+        details: `Requested assignment/access for client ${client.companyName} (${client.clientId})`,
+      }
+    })
+
+    return NextResponse.json({ success: true, data: accessRequest })
+  } catch (error) {
+    console.error("Failed to request client access:", error)
+    return NextResponse.json(
+      { error: "Internal Server Error" },
+      { status: 500 }
+    )
+  }
+}
